@@ -254,6 +254,15 @@ A viewer that stops reading is disconnected on its own, with a reason, and the j
 Detached from job-1763040000-4812-0: the client fell behind by 128 event(s)
 ```
 
+An event larger than 1 MiB, such as one carrying a very long provider response, does not fit in one
+frame. The viewer receives a `CONTROL` line in its place, or a `CONTROL_MESSAGE` event with `--json`,
+and the stream goes on. The event itself is recorded whole in the submitted job's `events.jsonl`:
+
+```text
+14:04:02  CONTROL
+      EXECUTOR_FINISHED event omitted: its 1310720 bytes exceed the 1048576-byte limit of the live stream. The submitted job's events.jsonl has it in full.
+```
+
 A [sequential chain](autonomous-jobs.md#sequential-jobs) is one piece of work with several job
 identities. Attaching to the job you submitted follows the whole chain, and each job of it can also
 be watched by its own name. Every one of those streams ends when the chain does.
@@ -387,7 +396,9 @@ Every frame is bounded at 1 MiB, and a malformed one is answered rather than tol
 
 * a frame that is not JSON, or not a message this version knows, gets `INVALID_REQUEST`;
 * a client speaking another protocol version gets `UNSUPPORTED_PROTOCOL`, naming both versions;
-* a frame that exceeds the size bound ends that connection;
+* a frame from a client that exceeds the size bound ends that connection;
+* a response that would exceed it is replaced: a job event by a notice that it was omitted, any other
+  answer by an `INTERNAL` error;
 * a connection that sends no request within ten seconds is disconnected.
 
 None of this can affect the daemon, the jobs or another client. Every connection is its own task: a

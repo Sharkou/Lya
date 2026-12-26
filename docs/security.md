@@ -172,7 +172,8 @@ rather than tolerated:
 
 * not JSON, or not a message this version knows → `INVALID_REQUEST`;
 * a different protocol version → `UNSUPPORTED_PROTOCOL`, naming both versions;
-* over the size bound → that connection ends.
+* a request over the size bound → that connection ends;
+* a response over it is never sent: a notice or an `INTERNAL` error saying so takes its place.
 
 Every connection is its own task, so a client that sends nonsense, stops reading or disappears
 mid-frame affects nothing but itself. A viewer that falls behind on an attach stream is disconnected
