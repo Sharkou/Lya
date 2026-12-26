@@ -672,9 +672,16 @@ impl DaemonState {
             Ok(Some(job)) if is_terminal(&job.status) => Ok(AttachMode::History {
                 status: job.status.label().to_owned(),
             }),
-            // Queued work and work this daemon has not started yet may be watched: the stream opens
-            // now and carries events as soon as they exist.
-            Ok(Some(_)) => Ok(AttachMode::Live),
+            // Queued work may be watched before it starts: the stream opens now and carries events
+            // as soon as they exist.
+            Ok(Some(job)) if job.status == JobStatus::Queued || self.is_driving(&job) => {
+                Ok(AttachMode::Live)
+            }
+            // Parked on a quota, interrupted, or driven by a foreground process: not finished, but
+            // nothing in this daemon will ever emit for it, so following it would be silence.
+            Ok(Some(job)) => Ok(AttachMode::History {
+                status: format!("{}, but this daemon is not driving it", job.status.label()),
+            }),
             Err(error) => Err(DaemonErrorResponse::new(
                 DaemonErrorCode::Internal,
                 error.to_string(),
@@ -683,12 +690,31 @@ impl DaemonState {
     }
 }
 
+impl DaemonState {
+    /// Whether this daemon is the one driving a job, including as the child of a sequential chain.
+    ///
+    /// Only the root of a chain has a control channel here, and a child does not record its root.
+    /// What identifies it is that its job lock is held while this daemon drives its repository: the
+    /// repository claim is exclusive, so nobody else can be driving a job there.
+    fn is_driving(&self, job: &JobState) -> bool {
+        let active = self.control.active_job_ids();
+        active.contains(&job.job_id)
+            || (JobLock::is_held(&self.store, &job.job_id).unwrap_or(false)
+                && active.iter().any(|root| {
+                    matches!(
+                        self.store.load_job(root),
+                        Ok(Some(root)) if root.project_path == job.project_path
+                    )
+                }))
+    }
+}
+
 /// What an attach can actually deliver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AttachMode {
     /// The job can still emit events, so the stream stays open and follows them.
     Live,
-    /// The job has finished. Its recorded history is replayed and the stream ends.
+    /// Nothing here will emit for this job. Its recorded history is replayed and the stream ends.
     History { status: String },
 }
 
@@ -741,6 +767,13 @@ enum Flow {
 /// for ever. It applies to the opening request only: once a client has asked for an event stream,
 /// silence is exactly what a viewer is supposed to produce.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long an attached stream stays silent before the daemon checks that the job can still emit.
+///
+/// A viewer normally learns that a job is over because its channel closes. That cannot happen for a
+/// channel opened just after the job released its own, nor for a queued job another process ran, so
+/// silence is checked against persisted state. Silence alone never ends a stream.
+const ATTACH_IDLE_CHECK: Duration = Duration::from_secs(5);
 
 /// Serve one client.
 ///
@@ -942,8 +975,8 @@ async fn handle(
 /// connection, and the daemon should forget the viewer then rather than at the next event. A client
 /// on an event stream has nothing to say, so anything it does send is ignored.
 ///
-/// A terminal job takes the short path instead: its history is replayed and the stream ends. No
-/// subscription is opened for it, because a job that has finished has no publisher and a viewer
+/// A job this daemon is not driving takes the short path instead: its history is replayed and the
+/// stream ends. No subscription is opened for it, because it has no publisher here and a viewer
 /// waiting on one would wait for as long as it was willing to.
 ///
 /// Nothing here can affect the job: a client that leaves, falls behind or closes mid-frame ends this
@@ -959,7 +992,7 @@ async fn stream_events(
     use tokio::sync::broadcast::error::RecvError;
 
     if let AttachMode::History { status } = mode {
-        return replay_terminal_job(state, job_id, status, writer).await;
+        return replay_history(state, job_id, status, writer).await;
     }
 
     let mut subscription = state.broadcaster.subscribe(job_id);
@@ -988,6 +1021,18 @@ async fn stream_events(
                 Ok(None) => return "the client detached".to_owned(),
                 Err(error) => return error.to_string(),
             },
+            // Restarted by every event, so it only fires with nothing left to deliver.
+            () = tokio::time::sleep(ATTACH_IDLE_CHECK) => {
+                if let Ok(AttachMode::History { status }) = state.may_attach(job_id) {
+                    let reason = format!("job {job_id} is {status}");
+                    let _ = write_response(&mut writer, DaemonResponse::Detached {
+                        job_id: job_id.to_owned(),
+                        reason: reason.clone(),
+                    }).await;
+                    writer.shutdown().await;
+                    return reason;
+                }
+            }
             reason = state.shutdown.wait() => {
                 let _ = write_response(&mut writer, DaemonResponse::Detached {
                     job_id: job_id.to_owned(),
@@ -1035,14 +1080,14 @@ async fn stream_events(
     }
 }
 
-/// Replay a finished job's recorded history, then end the stream.
+/// Replay the recorded history of a job nothing here will emit for, then end the stream.
 ///
 /// No subscription and no read half: there is no publisher to wait for and nothing a viewer could
 /// say. The reason the stream ends names the job's authoritative status and how much history was
 /// found, so a job whose event log is missing, empty or unreadable still produces a useful answer
 /// instead of silence. Unparseable lines are skipped by [`recorded_events`], which is deliberately
 /// tolerant: a log truncated by a crash is a record, never an authority.
-async fn replay_terminal_job(
+async fn replay_history(
     state: &Arc<DaemonState>,
     job_id: &str,
     status: &str,
@@ -2412,6 +2457,150 @@ mod tests {
         assert!(
             reason.contains("FAILED") && reason.contains("no recorded events"),
             "the reason should say what the job is and that nothing was recorded: {reason}"
+        );
+        client.close().await;
+        daemon.stop().await;
+        let _ = fs::remove_dir_all(home.path());
+        let _ = fs::remove_dir_all(project);
+    }
+
+    /// Attach to a job and read the stream until the daemon ends it.
+    async fn attach_until_detached(client: &mut DaemonClient, job_id: &str) -> (bool, String) {
+        let live = match client
+            .request(DaemonRequest::Attach {
+                job_id: job_id.to_owned(),
+                replay: false,
+            })
+            .await
+            .expect("an existing job should be observable")
+        {
+            DaemonResponse::Attached { live, .. } => live,
+            other => panic!("expected an attach, got {other:?}"),
+        };
+        let reason = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match client.next_message().await {
+                    Ok(Some(DaemonResponse::Detached { reason, .. })) => break reason,
+                    Ok(Some(_)) => {}
+                    other => panic!("the stream ended without a reason: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("a stream nobody publishes to must end with a reason");
+        (live, reason)
+    }
+
+    /// A parked job is not terminal, but nothing in this daemon will ever emit for it again.
+    #[tokio::test]
+    async fn attaching_to_a_parked_job_replays_and_explains_instead_of_hanging() {
+        let home = home();
+        let project = repository("daemon-parked-attach");
+        let store = StateStore::at(home.path());
+        for status in [
+            JobStatus::WaitingClaudeQuota,
+            JobStatus::Paused,
+            JobStatus::Running,
+        ] {
+            let mut parked = JobState::new(status.label(), "project", project.clone(), "parked");
+            parked.status = status;
+            store.save_job(&parked).expect("the job should persist");
+        }
+        let broadcaster = JobEventBroadcaster::new();
+        let (driver, _handles) = TestDriver::new(&home, broadcaster.clone(), &[]);
+        let daemon =
+            RunningDaemon::start(&home, driver, broadcaster, DaemonConfig::default()).await;
+
+        for label in ["WAITING_CLAUDE_QUOTA", "PAUSED", "RUNNING"] {
+            let mut client = daemon.client().await;
+            let (live, reason) = attach_until_detached(&mut client, label).await;
+            assert!(!live, "{label} has no publisher to follow");
+            assert!(
+                reason.contains(label) && reason.contains("not driving"),
+                "the reason should say why nothing will arrive: {reason}"
+            );
+            client.close().await;
+        }
+        daemon.stop().await;
+        let _ = fs::remove_dir_all(home.path());
+        let _ = fs::remove_dir_all(project);
+    }
+
+    /// The channel can be released between the attach decision and the subscription, and a queued
+    /// job can be run by another process. Either way the viewer is told, not left waiting.
+    #[tokio::test]
+    async fn a_viewer_is_told_when_its_job_stops_being_driven_here() {
+        let home = home();
+        let project = repository("daemon-attach-elsewhere");
+        let store = StateStore::at(home.path());
+        let mut queued = JobState::new("queued-job", "project", project.clone(), "queued");
+        queued.status = JobStatus::Queued;
+        store.save_job(&queued).expect("the job should persist");
+        let broadcaster = JobEventBroadcaster::new();
+        let (driver, _handles) = TestDriver::new(&home, broadcaster.clone(), &[]);
+        let daemon = RunningDaemon::start(
+            &home,
+            driver,
+            broadcaster,
+            DaemonConfig {
+                recover_queued: false,
+                ..DaemonConfig::default()
+            },
+        )
+        .await;
+        let mut client = daemon.client().await;
+
+        let ((live, reason), ()) =
+            tokio::join!(attach_until_detached(&mut client, "queued-job"), async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                queued.status = JobStatus::Accepted;
+                store.save_job(&queued).expect("the job should persist");
+            });
+
+        assert!(live, "a queued job stays attachable");
+        assert!(reason.contains("ACCEPTED"), "{reason}");
+        client.close().await;
+        daemon.stop().await;
+        let _ = fs::remove_dir_all(home.path());
+        let _ = fs::remove_dir_all(project);
+    }
+
+    /// The scheduler registers only the root of a chain, so a running child has no control channel
+    /// of its own. It is still driven here and must stay watchable by its own name.
+    #[tokio::test]
+    async fn a_running_sequential_child_is_still_followed_live() {
+        let home = home();
+        let project = repository("daemon-child-attach");
+        let store = StateStore::at(home.path());
+        let broadcaster = JobEventBroadcaster::new();
+        let (driver, mut handles) = TestDriver::new(&home, broadcaster.clone(), &["root"]);
+        let daemon =
+            RunningDaemon::start(&home, driver, broadcaster, DaemonConfig::default()).await;
+        let mut client = daemon.client().await;
+        let root = queued_id(&submit(&mut client, vec![job(&project, "root")]).await);
+        handles.started.recv().await.expect("the root should start");
+        // What the orchestrator does for a child: claim it, then persist it with the root's path.
+        let root_path = store
+            .load_job(&root)
+            .expect("state should be readable")
+            .expect("the root should be persisted")
+            .project_path;
+        let _child_lock = JobLock::acquire(&store, "child-job").expect("the child is claimed");
+        store
+            .save_job(&JobState::new("child-job", "project", root_path, "child"))
+            .expect("the child should persist");
+
+        let attached = client
+            .request(DaemonRequest::Attach {
+                job_id: "child-job".to_owned(),
+                replay: false,
+            })
+            .await
+            .expect("a child should be observable");
+
+        assert!(
+            matches!(attached, DaemonResponse::Attached { live: true, .. }),
+            "{attached:?}"
         );
         client.close().await;
         daemon.stop().await;

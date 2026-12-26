@@ -72,6 +72,12 @@ Ordering is FIFO and deterministic: a worker takes the first queued job whose re
 job whose repository is busy is skipped rather than allowed to hold a slot, so one contended
 repository never stalls unrelated work.
 
+A repository held by **another Lya process** is a different case, and `lya scheduler` does not wait
+for it: the job is reported as `NOT STARTED`, stays `QUEUED` on disk and makes the command exit
+non-zero. Run `lya scheduler --resume-queued` once the repository is free. The
+[daemon](daemon.md#ownership-and-exclusion) waits instead, because it has no later invocation to
+leave the job to.
+
 One job failing never cancels an unrelated job — every job keeps its own outcome, and the scheduler
 exits non-zero if any of them failed or was rejected.
 
@@ -174,6 +180,7 @@ both.
 | Watching one job | interleaved on one terminal | `lya attach <job-id>` |
 | Steering one job | not possible | `lya control <job-id> ...` |
 | Concurrency model | identical | identical |
+| Repository held by another Lya process | job reported as not started | job waits for it |
 | Job semantics | identical | identical |
 
 The daemon runs the same scheduler. Choose the scheduler for a bounded batch you want to watch to

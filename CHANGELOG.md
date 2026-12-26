@@ -8,6 +8,33 @@ every release as potentially breaking: the CLI and the public API are still movi
 
 ## [Unreleased]
 
+### Fixed
+
+* A job submitted to the daemon while another Lya process was driving its repository was refused at
+  its turn and then forgotten: still `QUEUED` on disk, but not run until the daemon restarted. It now
+  waits and starts once the repository is free, without holding an execution slot. If the other
+  process ran that same job in the meantime, it is not run a second time. `lya scheduler` still
+  reports such a job as not started and exits non-zero.
+* `lya attach` no longer hangs silently on a job that is not finished but that the daemon is not
+  driving — parked on a provider quota, interrupted, or driven by a foreground process. It replays
+  the recorded history, says why nothing will follow and exits. A viewer whose job stops being driven
+  without its stream closing is now told so as well. Queued jobs can still be attached to.
+* Daemon commands no longer wait for ever for a daemon that accepts a connection and never answers:
+  a request fails after 30 seconds. A quiet `lya attach` stream is never timed out. When a submission
+  ends without an answer, `lya submit` now says to check `lya daemon status` before retrying, because
+  the work may have been accepted.
+* `lya daemon start` no longer leaves its detached process running when it reports that the daemon
+  did not become reachable.
+* A job event larger than the 1 MiB frame limit no longer ends `lya attach`. The viewer is told which
+  event was omitted and the stream continues; the event is still recorded whole in `events.jsonl`. Any
+  other oversized answer, such as the status of a very long queue, is now a clear `INTERNAL` error
+  instead of a broken connection.
+* A long-running daemon no longer keeps a live-event channel for every job it has driven or been asked
+  to watch. Channels exist only while somebody is attached, and the streams of a sequential chain's
+  children now end with the chain instead of leaving their viewers waiting.
+* A daemon that persistently fails to accept connections no longer retries in a busy loop. Repeated
+  failures are retried after a delay that grows to at most one second and never holds up a shutdown.
+
 ### Changed
 
 * `lya attach <job-id>` now works on a job that has already finished: it replays the recorded
@@ -23,18 +50,6 @@ every release as potentially breaking: the CLI and the public API are still movi
   authenticated, so it no longer reads as a confirmed charge.
 * The `ATTACHED` response carries a `live` field saying whether events can still arrive. Additive
   and defaulted, so the protocol version is unchanged.
-
-### Fixed
-
-* A job event larger than the 1 MiB frame limit no longer ends `lya attach`. The viewer is told which
-  event was omitted and the stream continues; the event is still recorded whole in `events.jsonl`. Any
-  other oversized answer, such as the status of a very long queue, is now a clear `INTERNAL` error
-  instead of a broken connection.
-* A long-running daemon no longer keeps a live-event channel for every job it has driven or been asked
-  to watch. Channels exist only while somebody is attached, and the streams of a sequential chain's
-  children now end with the chain instead of leaving their viewers waiting.
-* A daemon that persistently fails to accept connections no longer retries in a busy loop. Repeated
-  failures are retried after a delay that grows to at most one second and never holds up a shutdown.
 
 ### Documentation
 

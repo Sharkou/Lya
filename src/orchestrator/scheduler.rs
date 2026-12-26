@@ -30,6 +30,10 @@
 //!   handing work to [`SchedulerAdmission::submit`] while jobs run, and resolves once admission is
 //!   closed and the queue is drained.
 //!
+//! They differ in one respect. A repository claimed by another Lya process makes a batch report the
+//! job as not started, because the command that asked is still there to be told. A serving scheduler
+//! waits for the claim instead: nobody would ever hand it that job again.
+//!
 //! Two rules define it:
 //!
 //! * different repositories may run concurrently;
@@ -39,7 +43,7 @@
 //! [`AutonomousOrchestrator`]: super::job::AutonomousOrchestrator
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     error::Error,
     fmt,
     path::PathBuf,
@@ -48,23 +52,31 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 use super::{
     control::{ControlReceiver, ControlSender},
     events::{EventSinkError, current_unix_millis, format_timestamp, style},
     job::new_job_id,
     lock::JobLock,
-    repository_lock::{RepositoryIdentity, RepositoryLock},
+    repository_lock::{RepositoryIdentity, RepositoryLock, RepositoryLockError},
     state::{JobState, JobStatus, RunConfiguration, StateError, StateStore},
     supervisor::Project,
 };
 
 /// How many repositories may be driven at once by default.
 pub const DEFAULT_MAX_CONCURRENT: usize = 2;
+
+/// How long a serving scheduler leaves a repository alone after finding it claimed by another
+/// process.
+///
+/// The operating system does not announce a released file lock, so the claim has to be tried again.
+/// One attempt per second and repository costs nothing next to the work being waited for.
+const REPOSITORY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Whether a scheduled entry starts new work or continues a persisted job.
 ///
@@ -600,6 +612,9 @@ struct QueueEntry {
 struct QueueState {
     pending: VecDeque<QueueEntry>,
     active: HashSet<String>,
+    /// Repositories another process was found holding, and when to try each again. Every key has at
+    /// least one pending entry: it is added as an entry goes back and removed as one is taken.
+    held_elsewhere: HashMap<String, Instant>,
 }
 
 impl QueueState {
@@ -610,10 +625,16 @@ impl QueueState {
     /// from wasting an execution slot; taking the *first* runnable entry is what keeps the order
     /// FIFO and the outcome deterministic.
     fn take_runnable(&mut self) -> (Option<QueueEntry>, Vec<(String, String, PathBuf)>) {
+        let now = Instant::now();
         let mut announcements = Vec::new();
         let mut chosen = None;
         for (index, entry) in self.pending.iter_mut().enumerate() {
-            if !self.active.contains(entry.repository.key()) {
+            let key = entry.repository.key();
+            let held_elsewhere = self
+                .held_elsewhere
+                .get(key)
+                .is_some_and(|retry_at| *retry_at > now);
+            if !self.active.contains(key) && !held_elsewhere {
                 chosen = Some(index);
                 break;
             }
@@ -633,6 +654,7 @@ impl QueueState {
             .pending
             .remove(index)
             .expect("the scanned index exists in the queue");
+        self.held_elsewhere.remove(entry.repository.key());
         self.active.insert(entry.repository.key().to_owned());
         (Some(entry), announcements)
     }
@@ -643,10 +665,30 @@ impl QueueState {
 
     /// Put back an entry that was taken but never started.
     ///
-    /// At the front, because it was already first in line: a worker that gives an entry back
-    /// because a stop arrived must not push it behind work that was queued after it.
+    /// In submission order: an entry given back must not fall behind work that was queued after it,
+    /// nor overtake older work that was blocked when it was taken.
     fn requeue(&mut self, entry: QueueEntry) {
-        self.pending.push_front(entry);
+        let index = self
+            .pending
+            .iter()
+            .position(|other| other.position > entry.position)
+            .unwrap_or(self.pending.len());
+        self.pending.insert(index, entry);
+    }
+
+    /// Put back an entry whose repository another process holds, and leave that repository alone
+    /// until the next attempt is due.
+    fn defer(&mut self, entry: QueueEntry) {
+        let key = entry.repository.key().to_owned();
+        self.release(&key);
+        self.held_elsewhere
+            .insert(key, Instant::now() + REPOSITORY_RETRY_INTERVAL);
+        self.requeue(entry);
+    }
+
+    /// When the next repository held by another process is due for another attempt.
+    fn next_retry(&self) -> Option<Instant> {
+        self.held_elsewhere.values().min().copied()
     }
 }
 
@@ -979,7 +1021,7 @@ impl<D: JobDriver> Scheduler<D> {
             .count();
         self.shared.close_admission();
         let workers = self.max_concurrent.min(accepted.max(1));
-        self.drive(accepted, workers).await
+        self.drive(accepted, workers, HeldRepository::Reject).await
     }
 
     /// Drive work for as long as admission stays open.
@@ -999,10 +1041,15 @@ impl<D: JobDriver> Scheduler<D> {
             .pending
             .len();
         let workers = self.max_concurrent;
-        self.drive(queued, workers).await
+        self.drive(queued, workers, HeldRepository::Wait).await
     }
 
-    async fn drive(self, queued: usize, workers: usize) -> Result<SchedulerReport, SchedulerError> {
+    async fn drive(
+        self,
+        queued: usize,
+        workers: usize,
+        held: HeldRepository,
+    ) -> Result<SchedulerReport, SchedulerError> {
         self.shared.emit(
             self.events.as_ref(),
             SchedulerEventKind::SchedulerStarted {
@@ -1028,7 +1075,7 @@ impl<D: JobDriver> Scheduler<D> {
             let control = self.control.clone();
             let progress = self.shared.progress_receiver.clone();
             handles.push(tokio::spawn(async move {
-                worker(shared, store, driver, events, control, progress).await;
+                worker(shared, store, driver, events, control, progress, held).await;
             }));
         }
         for handle in handles {
@@ -1097,6 +1144,15 @@ impl<D: JobDriver> Scheduler<D> {
     }
 }
 
+/// What to do with a job whose repository another Lya process is driving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldRepository {
+    /// Report it as not started and leave it `QUEUED` on disk.
+    Reject,
+    /// Keep it queued and try again later.
+    Wait,
+}
+
 /// One execution slot.
 ///
 /// Exactly `max_concurrent` of these exist; no task is spawned per job, so concurrency is bounded
@@ -1108,6 +1164,7 @@ async fn worker<D: JobDriver>(
     events: Arc<dyn SchedulerEventSink>,
     control: SchedulerControl,
     mut progress: watch::Receiver<u64>,
+    held: HeldRepository,
 ) {
     loop {
         if control.stop_requested() {
@@ -1140,12 +1197,10 @@ async fn worker<D: JobDriver>(
             );
         }
         let Some(entry) = entry else {
-            let pending_empty = shared
-                .queue
-                .lock()
-                .expect("scheduler queue lock")
-                .pending
-                .is_empty();
+            let (pending_empty, next_retry) = {
+                let queue = shared.queue.lock().expect("scheduler queue lock");
+                (queue.pending.is_empty(), queue.next_retry())
+            };
             // A drained queue only ends this worker once nothing more can be submitted. While
             // admission stays open — the daemon's shape — the worker waits for the next submission
             // instead of exiting, so a daemon never has to restart a scheduler to accept work.
@@ -1153,9 +1208,18 @@ async fn worker<D: JobDriver>(
                 return;
             }
             // Only a released repository, a new submission or admission closing can change the
-            // answer.
-            if progress.changed().await.is_err() {
-                return;
+            // answer — or, for a repository held by another process, the next attempt falling due.
+            let retry = async {
+                match next_retry {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                changed = progress.changed() => if changed.is_err() {
+                    return;
+                },
+                () = retry => {}
             }
             continue;
         };
@@ -1182,6 +1246,35 @@ async fn worker<D: JobDriver>(
             return;
         }
 
+        // In-process bookkeeping already proved no other worker holds this repository; this proves
+        // no other Lya process holds it either.
+        let repository_lock = match RepositoryLock::acquire(&store, &entry.repository) {
+            Err(RepositoryLockError::Held { .. }) if held == HeldRepository::Wait => {
+                let announcement =
+                    (!entry.wait_announced).then(|| SchedulerEventKind::WaitingForRepository {
+                        job_id: entry.job_id.clone(),
+                        project_name: entry.project.name.clone(),
+                        repository: entry.repository.root().to_owned(),
+                    });
+                shared
+                    .queue
+                    .lock()
+                    .expect("scheduler queue lock")
+                    .defer(QueueEntry {
+                        wait_announced: true,
+                        ..entry
+                    });
+                if let Some(announcement) = announcement {
+                    shared.emit(events.as_ref(), announcement);
+                }
+                // Idle workers have to learn when the next attempt is due: this one may be busy
+                // with another repository by then.
+                shared.announce_progress();
+                continue;
+            }
+            claim => claim,
+        };
+
         let report = execute(
             &shared,
             &store,
@@ -1189,6 +1282,7 @@ async fn worker<D: JobDriver>(
             events.as_ref(),
             &control,
             entry,
+            repository_lock,
         )
         .await;
         shared
@@ -1205,7 +1299,31 @@ async fn worker<D: JobDriver>(
     }
 }
 
-/// Claim, drive and release exactly one scheduled job.
+/// Whether another process has already moved this job on since it was queued here.
+///
+/// The process that held the repository may have been a `lya scheduler --resume-queued` driving this
+/// very job. Persisted state is the authority on that, and it can only be trusted once both claims
+/// are held — before then the other process may still be writing it.
+fn no_longer_startable(store: &StateStore, entry: &QueueEntry) -> Option<String> {
+    let job = match store.load_job(&entry.job_id) {
+        Ok(Some(job)) => job,
+        Ok(None) => return Some(format!("job {} is no longer persisted", entry.job_id)),
+        Err(error) => return Some(format!("could not read job {}: {error}", entry.job_id)),
+    };
+    let startable = match entry.mode {
+        ScheduleMode::Start => job.status == JobStatus::Queued,
+        ScheduleMode::Resume => job.status.is_resumable(),
+    };
+    (!startable).then(|| {
+        format!(
+            "job {} became {} while it was queued here",
+            entry.job_id,
+            job.status.label()
+        )
+    })
+}
+
+/// Drive exactly one scheduled job under its claims, and release them.
 ///
 /// Claim order is repository first, job second, everywhere in Lya, so the two layers can never
 /// deadlock against each other.
@@ -1216,44 +1334,37 @@ async fn execute<D: JobDriver + ?Sized>(
     events: &dyn SchedulerEventSink,
     control: &SchedulerControl,
     entry: QueueEntry,
+    repository_lock: Result<RepositoryLock, RepositoryLockError>,
 ) -> ScheduledJobReport {
-    let rejected = |reason: String| ScheduledJobReport {
-        position: entry.position,
-        job_id: entry.job_id.clone(),
-        project_name: entry.project.name.clone(),
-        outcome: ScheduledOutcome::Rejected { reason },
+    let rejected = |reason: String| {
+        shared.emit(
+            events,
+            SchedulerEventKind::JobRejected {
+                job_id: entry.job_id.clone(),
+                project_name: entry.project.name.clone(),
+                reason: reason.clone(),
+            },
+        );
+        ScheduledJobReport {
+            position: entry.position,
+            job_id: entry.job_id.clone(),
+            project_name: entry.project.name.clone(),
+            outcome: ScheduledOutcome::Rejected { reason },
+        }
     };
 
-    // In-process bookkeeping already proved no other worker holds this repository; this proves no
-    // other Lya process holds it either, and keeps holding it for the whole sequential chain.
-    let repository_lock = match RepositoryLock::acquire(store, &entry.repository) {
+    // Held for the whole sequential chain, not just for the job named here.
+    let repository_lock = match repository_lock {
         Ok(lock) => lock,
-        Err(error) => {
-            shared.emit(
-                events,
-                SchedulerEventKind::JobRejected {
-                    job_id: entry.job_id.clone(),
-                    project_name: entry.project.name.clone(),
-                    reason: error.to_string(),
-                },
-            );
-            return rejected(error.to_string());
-        }
+        Err(error) => return rejected(error.to_string()),
     };
     let job_lock = match JobLock::acquire(store, &entry.job_id) {
         Ok(lock) => lock,
-        Err(error) => {
-            shared.emit(
-                events,
-                SchedulerEventKind::JobRejected {
-                    job_id: entry.job_id.clone(),
-                    project_name: entry.project.name.clone(),
-                    reason: error.to_string(),
-                },
-            );
-            return rejected(error.to_string());
-        }
+        Err(error) => return rejected(error.to_string()),
     };
+    if let Some(reason) = no_longer_startable(store, &entry) {
+        return rejected(reason);
+    }
 
     let (sender, receiver) = ControlReceiver::new();
     control.register(&entry.job_id, sender);
@@ -1395,6 +1506,7 @@ mod tests {
             Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
         },
+        time::Duration,
     };
 
     use tokio::sync::{mpsc, oneshot};
@@ -2218,8 +2330,170 @@ mod tests {
             ScheduledOutcome::Rejected { ref reason } if reason.contains("another Lya process")
         ));
         assert!(!report.is_success());
+        assert_eq!(
+            persisted_status(&home, &report.jobs[0].job_id),
+            JobStatus::Queued,
+            "a refused batch job stays available to `--resume-queued`"
+        );
         drop(elsewhere);
         cleanup(vec![home, project_path]);
+    }
+
+    fn persisted_status(home: &Path, job_id: &str) -> JobStatus {
+        StateStore::at(home)
+            .load_job(job_id)
+            .expect("state should be readable")
+            .expect("the job should be persisted")
+            .status
+    }
+
+    /// A long-lived scheduler has no later invocation to pick refused work up again, so it waits
+    /// for a repository another process holds — without giving up the only slot to that wait.
+    #[tokio::test]
+    async fn a_serving_scheduler_waits_for_a_repository_claimed_by_another_process() {
+        let home = unique("scheduler-wait-home");
+        let contended = repository("wait-contended");
+        let free = repository("wait-free");
+        let identity = RepositoryIdentity::resolve(&contended).expect("identity");
+        let elsewhere = RepositoryLock::acquire(&StateStore::at(&home), &identity)
+            .expect("claim should be taken");
+        let (driver, mut started, _) = GatedDriver::new(Vec::new());
+        let sink = Arc::new(RecordingSchedulerSink::default());
+        let scheduler = Scheduler::new(driver, StateStore::at(&home))
+            .with_max_concurrent(1)
+            .with_event_sink(Arc::clone(&sink) as Arc<dyn SchedulerEventSink>);
+        let admission = scheduler.admission();
+        admission
+            .submit(vec![
+                ScheduledRequest::new(project(&contended), "first"),
+                ScheduledRequest::new(project(&contended), "second"),
+                ScheduledRequest::new(project(&free), "unrelated"),
+            ])
+            .expect("work should be accepted");
+        let serving = tokio::spawn(scheduler.serve());
+
+        let first = started.recv().await.expect("unrelated work should start");
+        assert_eq!(
+            first,
+            project(&free).name,
+            "a repository held elsewhere must not block another one"
+        );
+        // Long enough for several further attempts at the held claim.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(2_500), started.recv())
+                .await
+                .is_err(),
+            "a repository driven elsewhere must never be driven here"
+        );
+
+        drop(elsewhere);
+        for _ in 0..2 {
+            let name = tokio::time::timeout(Duration::from_secs(10), started.recv())
+                .await
+                .expect("the waiting job should start once the repository is free")
+                .expect("the driver should still be running");
+            assert_eq!(name, project(&contended).name);
+        }
+        admission.close();
+        let report = serving
+            .await
+            .expect("the scheduler task should join")
+            .expect("the scheduler should finish");
+
+        assert!(report.is_success(), "{report:?}");
+        let announced = sink
+            .kinds()
+            .into_iter()
+            .filter(|kind| matches!(kind, SchedulerEventKind::WaitingForRepository { .. }))
+            .count();
+        assert_eq!(
+            announced, 2,
+            "each waiting job is announced once, not per attempt"
+        );
+        cleanup(vec![home, contended, free]);
+    }
+
+    /// The process holding the repository may be a `lya scheduler --resume-queued` that is running
+    /// this very job. Waiting must not turn that into a second run of finished work.
+    #[tokio::test]
+    async fn a_job_another_process_ran_while_it_waited_is_not_run_again() {
+        let home = unique("scheduler-taken-home");
+        let contended = repository("taken-contended");
+        let identity = RepositoryIdentity::resolve(&contended).expect("identity");
+        let elsewhere = RepositoryLock::acquire(&StateStore::at(&home), &identity)
+            .expect("claim should be taken");
+        let (driver, mut started, _) = GatedDriver::new(Vec::new());
+        let scheduler = Scheduler::new(driver, StateStore::at(&home));
+        let admission = scheduler.admission();
+        let accepted = admission
+            .submit(vec![ScheduledRequest::new(project(&contended), "once")])
+            .expect("work should be accepted");
+        let job_id = accepted[0].job_id().to_owned();
+        let serving = tokio::spawn(scheduler.serve());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), started.recv())
+                .await
+                .is_err()
+        );
+
+        record_driven(&home, &job_id, JobStatus::Accepted);
+        drop(elsewhere);
+        admission.close();
+        let report = tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .expect("the drained scheduler should finish")
+            .expect("the scheduler task should join")
+            .expect("the scheduler should finish");
+
+        assert!(
+            started.try_recv().is_err(),
+            "finished work must not run twice"
+        );
+        assert!(
+            matches!(
+                &report.jobs[0].outcome,
+                ScheduledOutcome::Rejected { reason } if reason.contains("ACCEPTED")
+            ),
+            "{report:?}"
+        );
+        assert_eq!(persisted_status(&home, &job_id), JobStatus::Accepted);
+        cleanup(vec![home, contended]);
+    }
+
+    #[tokio::test]
+    async fn a_stop_leaves_a_job_waiting_for_another_process_queued() {
+        let home = unique("scheduler-wait-stop-home");
+        let contended = repository("wait-stop-contended");
+        let identity = RepositoryIdentity::resolve(&contended).expect("identity");
+        let elsewhere = RepositoryLock::acquire(&StateStore::at(&home), &identity)
+            .expect("claim should be taken");
+        let (driver, mut started, _) = GatedDriver::new(Vec::new());
+        let scheduler = Scheduler::new(driver, StateStore::at(&home));
+        let admission = scheduler.admission();
+        let control = scheduler.control();
+        let accepted = admission
+            .submit(vec![ScheduledRequest::new(project(&contended), "waiting")])
+            .expect("work should be accepted");
+        let job_id = accepted[0].job_id().to_owned();
+        let serving = tokio::spawn(scheduler.serve());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), started.recv())
+                .await
+                .is_err()
+        );
+
+        control.request_stop();
+        admission.close();
+        let report = tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .expect("a waiting job must not hold up a stop")
+            .expect("the scheduler task should join")
+            .expect("the scheduler should finish");
+
+        assert_eq!(report.queued_remaining, vec![job_id.clone()]);
+        assert_eq!(persisted_status(&home, &job_id), JobStatus::Queued);
+        drop(elsewhere);
+        cleanup(vec![home, contended]);
     }
 
     /// A job that fails before its driver ever writes state must not stay advertised as queued: the
