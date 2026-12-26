@@ -393,6 +393,10 @@ Every frame is bounded at 1 MiB, and a malformed one is answered rather than tol
 None of this can affect the daemon, the jobs or another client. Every connection is its own task: a
 client that sends nonsense, stops reading, or disappears mid-frame is the only thing affected.
 
+If accepting connections itself keeps failing, for example because the process has run out of file
+descriptors, the daemon retries with a growing delay of at most one second. Jobs keep running
+meanwhile, and a shutdown requested during the delay takes effect at once.
+
 ## Observability
 
 The daemon keeps its own structured history, separate from job events:

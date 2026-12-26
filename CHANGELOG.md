@@ -29,6 +29,8 @@ every release as potentially breaking: the CLI and the public API are still movi
 * A long-running daemon no longer keeps a live-event channel for every job it has driven or been asked
   to watch. Channels exist only while somebody is attached, and the streams of a sequential chain's
   children now end with the chain instead of leaving their viewers waiting.
+* A daemon that persistently fails to accept connections no longer retries in a busy loop. Repeated
+  failures are retried after a delay that grows to at most one second and never holds up a shutdown.
 
 ### Documentation
 
