@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::orchestrator::{
     control::ControlCommand,
-    events::JobEvent,
+    events::{JobEvent, JobEventKind},
     publisher::GitPublishConfig,
     state::{
         DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_JOBS, JobState, MAX_ACTIVE_USER_INSTRUCTION_BYTES,
@@ -48,8 +48,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Longest accepted frame, in bytes, in either direction.
 ///
-/// A client cannot make the daemon allocate without bound, and a job event that would exceed it is
-/// a bug in the emitter rather than something to stream.
+/// A client cannot make the daemon allocate without bound. In the other direction a job event can
+/// legitimately be larger, since it carries whole prompts and provider responses, so
+/// [`encode_response`] says what it left out instead of sending a frame its reader would refuse.
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
 /// An attach is live unless the daemon says otherwise, which is what the field's absence means.
@@ -491,12 +492,59 @@ pub fn decode_request(line: &str) -> Result<DaemonRequest, DaemonErrorResponse> 
     Ok(message.message)
 }
 
-/// Encode one message as a frame, newline included.
+/// Encode one message as a frame, newline included, never longer than a reader accepts.
+///
+/// A reader that meets a frame over [`MAX_MESSAGE_BYTES`] can only drop the connection, which would
+/// end an attach over a single large event. The message is replaced instead, by one that says what
+/// is missing.
 pub fn encode_response(response: DaemonResponse) -> Result<Vec<u8>, String> {
-    let mut line = serde_json::to_vec(&ServerMessage::new(response))
-        .map_err(|error| format!("could not encode the response: {error}"))?;
+    let message = ServerMessage::new(response);
+    let mut line = encode_line(&message)?;
+    if line.len() > MAX_MESSAGE_BYTES {
+        let notice = oversized_notice(message.message, line.len());
+        line = encode_line(&ServerMessage::new(notice))?;
+        if line.len() > MAX_MESSAGE_BYTES {
+            return Err(format!("a response exceeded {MAX_MESSAGE_BYTES} bytes"));
+        }
+    }
     line.push(b'\n');
     Ok(line)
+}
+
+fn encode_line(message: &ServerMessage) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(message).map_err(|error| format!("could not encode the response: {error}"))
+}
+
+/// What is sent in place of a response of `bytes` bytes that does not fit in one frame.
+///
+/// An event becomes a control message about the same job at the same moment, which every client
+/// already knows how to show, so nothing on the wire changes meaning. Anything else is the answer
+/// to a request, and that request failed.
+fn oversized_notice(response: DaemonResponse, bytes: usize) -> DaemonResponse {
+    match response {
+        DaemonResponse::Event { mut event } => {
+            let name = serde_json::to_value(&event.kind)
+                .ok()
+                .and_then(|kind| Some(kind.get("event")?.as_str()?.to_owned()))
+                .unwrap_or_else(|| "job".to_owned());
+            event.kind = JobEventKind::ControlMessage {
+                message: format!(
+                    "{name} event omitted: its {bytes} bytes exceed the {MAX_MESSAGE_BYTES}-byte \
+                     limit of the live stream. The submitted job's events.jsonl has it in full."
+                ),
+            };
+            DaemonResponse::Event { event }
+        }
+        _ => DaemonResponse::Error {
+            error: DaemonErrorResponse::new(
+                DaemonErrorCode::Internal,
+                format!(
+                    "the answer is {bytes} bytes long and a frame may not exceed \
+                     {MAX_MESSAGE_BYTES}"
+                ),
+            ),
+        },
+    }
 }
 
 /// Encode one request as a frame, newline included.
@@ -529,7 +577,7 @@ mod tests {
     };
     use crate::orchestrator::{
         control::ControlCommand,
-        events::JobEvent,
+        events::{JobEvent, JobEventKind},
         state::{JobState, MAX_ACTIVE_USER_INSTRUCTION_BYTES},
     };
 
@@ -824,6 +872,100 @@ mod tests {
             DaemonResponse::Error {
                 error: DaemonErrorResponse::new(DaemonErrorCode::UnknownJob, "no such job")
             }
+        );
+    }
+
+    /// The reader refuses a frame over the limit and loses the connection with it, so an oversized
+    /// event is replaced by a notice the viewer can read instead of being sent.
+    #[test]
+    fn an_oversized_event_is_replaced_by_a_notice_that_fits() {
+        let project = crate::orchestrator::supervisor::Project {
+            name: "project".to_owned(),
+            path: std::path::PathBuf::from("/work/project"),
+        };
+        let event = JobEvent::new(
+            "job-1",
+            &project,
+            Some(2),
+            JobEventKind::SupervisorStarted {
+                prompt: "x".repeat(MAX_MESSAGE_BYTES),
+            },
+        );
+
+        let frame = encode_response(DaemonResponse::Event {
+            event: Box::new(event.clone()),
+        })
+        .expect("an oversized event should still encode");
+
+        assert!(frame.len() <= MAX_MESSAGE_BYTES + 1, "{}", frame.len());
+        let line = String::from_utf8(frame).expect("a frame is UTF-8");
+        let DaemonResponse::Event { event: notice } =
+            decode_response(line.trim_end()).expect("the frame should decode")
+        else {
+            panic!("the stream should still carry an event");
+        };
+        assert_eq!(notice.job_id, event.job_id);
+        assert_eq!(notice.iteration, event.iteration);
+        assert_eq!(notice.timestamp_unix_millis, event.timestamp_unix_millis);
+        let JobEventKind::ControlMessage { message } = &notice.kind else {
+            panic!("expected a notice, got {:?}", notice.kind);
+        };
+        assert!(message.contains("SUPERVISOR_STARTED"), "{message}");
+        assert!(message.contains("omitted"), "{message}");
+        assert!(message.contains("events.jsonl"), "{message}");
+    }
+
+    /// The limit is on the frame without its newline, exactly as the reader measures it. An event
+    /// that just fits is sent untouched.
+    #[test]
+    fn an_event_of_exactly_the_limit_is_sent_unchanged() {
+        let response = |prompt: String| DaemonResponse::Event {
+            event: Box::new(JobEvent {
+                timestamp_unix_millis: 7,
+                job_id: "job-1".to_owned(),
+                project_name: "project".to_owned(),
+                project_path: std::path::PathBuf::from("/work/project"),
+                iteration: None,
+                kind: JobEventKind::SupervisorStarted { prompt },
+            }),
+        };
+        let overhead = encode_response(response(String::new()))
+            .expect("an event should encode")
+            .len()
+            - 1;
+        let largest = response("x".repeat(MAX_MESSAGE_BYTES - overhead));
+
+        let frame = encode_response(largest.clone()).expect("an event should encode");
+
+        assert_eq!(frame.len(), MAX_MESSAGE_BYTES + 1);
+        let line = String::from_utf8(frame).expect("a frame is UTF-8");
+        assert_eq!(
+            decode_response(line.trim_end()).expect("the frame should decode"),
+            largest
+        );
+    }
+
+    /// A one-off answer has no stream to preserve, but it still has to say what went wrong.
+    #[test]
+    fn an_oversized_answer_becomes_an_error_that_names_the_limit() {
+        let frame = encode_response(DaemonResponse::Detached {
+            job_id: "job-1".to_owned(),
+            reason: "x".repeat(MAX_MESSAGE_BYTES),
+        })
+        .expect("an oversized answer should still encode");
+
+        assert!(frame.len() <= MAX_MESSAGE_BYTES + 1, "{}", frame.len());
+        let line = String::from_utf8(frame).expect("a frame is UTF-8");
+        let DaemonResponse::Error { error } =
+            decode_response(line.trim_end()).expect("the frame should decode")
+        else {
+            panic!("expected an error");
+        };
+        assert_eq!(error.code, DaemonErrorCode::Internal);
+        assert!(
+            error.message.contains(&MAX_MESSAGE_BYTES.to_string()),
+            "{}",
+            error.message
         );
     }
 }

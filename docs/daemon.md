@@ -52,6 +52,9 @@ than a failure from a child nobody can see:
 A Lya daemon is already running for /home/you/.lya as process 4812 on /home/you/.lya/daemon.sock.
 ```
 
+If the daemon does not become reachable, `lya daemon start` stops the process it launched, says so
+and exits with a failure, so a failed start leaves nothing running behind it.
+
 | Option | Meaning |
 | --- | --- |
 | `--max-concurrent <n>` | how many repositories may be driven at once (default 2) |
@@ -177,7 +180,8 @@ There is no submission identity on the wire and no de-duplication, so **re-runni
 against the same repository. They will not run concurrently — the repository claim serialises them —
 but the work does happen twice.
 
-If a submission fails in a way that leaves it unclear, check before retrying:
+A client waits at most 30 seconds for the answer to a request. A submission that times out, or whose
+connection drops, says that the work may have been accepted. Check before retrying:
 
 ```bash
 lya daemon status
@@ -222,7 +226,7 @@ A job that reached a terminal status — `ACCEPTED`, `PUBLISHED`, `FAILED`, `STO
 history and exits:
 
 ```text
-Replaying job-1763040000-4812-0. It has finished, so no further events will arrive.
+Replaying job-1763040000-4812-0. This daemon is not driving it, so no further events will arrive.
 14:03:21  SUPERVISOR  CLAUDE
       ...
 job-1763040000-4812-0 is ACCEPTED; replayed 9 recorded event(s)
@@ -244,6 +248,18 @@ instead:
 job-1763039000-3140-0 is FAILED; no recorded events were found
 ```
 
+A job that is not finished but that **this daemon is not driving** is answered the same way: one
+parked on a provider quota, one that was interrupted, or one a foreground process is running. Its
+history is replayed and the last line says why nothing will follow:
+
+```text
+job job-1763039000-3140-0 is WAITING_CLAUDE_QUOTA, but this daemon is not driving it; replayed 9 recorded event(s)
+```
+
+A queued job is followed live, and so is a running job of a sequential chain. If a followed job stops
+being driven here without its stream closing — a foreground scheduler ran it, for example — the
+viewer is told within a few seconds. Silence alone never ends a stream.
+
 A job that was never persisted is still `UNKNOWN_JOB` — that is the one attach refusal left. And
 this is **attach only**: `lya control` against a finished job still reports `JOB_TERMINAL`, because
 observing a finished job is harmless and steering one is not.
@@ -254,9 +270,18 @@ A viewer that stops reading is disconnected on its own, with a reason, and the j
 Detached from job-1763040000-4812-0: the client fell behind by 128 event(s)
 ```
 
+An event larger than 1 MiB, such as one carrying a very long provider response, does not fit in one
+frame. The viewer receives a `CONTROL` line in its place, or a `CONTROL_MESSAGE` event with `--json`,
+and the stream goes on. The event itself is recorded whole in the submitted job's `events.jsonl`:
+
+```text
+14:04:02  CONTROL
+      EXECUTOR_FINISHED event omitted: its 1310720 bytes exceed the 1048576-byte limit of the live stream. The submitted job's events.jsonl has it in full.
+```
+
 A [sequential chain](autonomous-jobs.md#sequential-jobs) is one piece of work with several job
 identities. Attaching to the job you submitted follows the whole chain, and each job of it can also
-be watched by its own name.
+be watched by its own name. Every one of those streams ends when the chain does.
 
 `--json` streams the raw events instead, one object per line.
 
@@ -339,7 +364,10 @@ Consequently:
 
 * a foreground `lya run`, `lya resume` or `lya scheduler` cannot drive a job or a repository the
   daemon owns; it is refused, not queued behind it;
-* the daemon cannot take over a job or a repository a foreground process owns;
+* the daemon cannot take over a job or a repository a foreground process owns. A job queued for such
+  a repository stays `QUEUED`, holds no execution slot, and starts within about a second of the
+  repository becoming free. If the foreground process ran that very job in the meantime, the daemon
+  does not run it again;
 * scheduler concurrency, persisted resume rules and queued-job semantics are unchanged.
 
 Both directions fail closed, and both are enforced by the operating system rather than by
@@ -387,11 +415,17 @@ Every frame is bounded at 1 MiB, and a malformed one is answered rather than tol
 
 * a frame that is not JSON, or not a message this version knows, gets `INVALID_REQUEST`;
 * a client speaking another protocol version gets `UNSUPPORTED_PROTOCOL`, naming both versions;
-* a frame that exceeds the size bound ends that connection;
+* a frame from a client that exceeds the size bound ends that connection;
+* a response that would exceed it is replaced: a job event by a notice that it was omitted, any other
+  answer by an `INTERNAL` error;
 * a connection that sends no request within ten seconds is disconnected.
 
 None of this can affect the daemon, the jobs or another client. Every connection is its own task: a
 client that sends nonsense, stops reading, or disappears mid-frame is the only thing affected.
+
+If accepting connections itself keeps failing, for example because the process has run out of file
+descriptors, the daemon retries with a growing delay of at most one second. Jobs keep running
+meanwhile, and a shutdown requested during the delay takes effect at once.
 
 ## Observability
 

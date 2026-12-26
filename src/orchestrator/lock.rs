@@ -70,6 +70,31 @@ impl JobLock {
         })
     }
 
+    /// Whether some process is driving this job right now.
+    ///
+    /// A probe, not an acquisition: it takes and releases the kernel's lock on its own handle and
+    /// leaves the recorded owner alone. A job that was never locked has no lock file, and asking
+    /// about it does not create one.
+    pub fn is_held(store: &StateStore, job_id: &str) -> Result<bool, LockError> {
+        let path = store
+            .job_directory(job_id)
+            .map_err(LockError::State)?
+            .join("lock.json");
+        let file = match fs::OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(LockError::Io(error.to_string())),
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                Ok(false)
+            }
+            Err(fs::TryLockError::WouldBlock) => Ok(true),
+            Err(fs::TryLockError::Error(error)) => Err(LockError::Io(error.to_string())),
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

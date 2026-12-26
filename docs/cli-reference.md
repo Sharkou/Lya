@@ -408,6 +408,9 @@ The child is started with `LYA_HOME` pinned to the home this command resolved, s
 adopt a different one. Its stdout and stderr go to `LYA_HOME/daemon/daemon.log`, which is also where
 a startup failure explains itself.
 
+If the daemon does not become reachable, the process that was launched is stopped and the command
+exits non-zero.
+
 ---
 
 ## `lya daemon run`
@@ -534,7 +537,8 @@ job-1763040000-4812-0  QUEUED  /home/you/projects/api
 
 Submission is **at-least-once**: a job id is returned only after that job exists on disk as
 `QUEUED`, but a durably accepted batch whose response is lost looks like a failure. Re-running an
-identical `lya submit` can therefore create duplicate jobs. Check with `lya daemon status` before
+identical `lya submit` can therefore create duplicate jobs. When no answer arrives within 30 seconds,
+or the connection drops, the command exits non-zero and says so. Check with `lya daemon status` before
 retrying — see [Daemon — delivery semantics](daemon.md#delivery-semantics).
 
 ---
@@ -557,12 +561,13 @@ What an attach does depends on whether the job can still emit anything:
 
 | Job | `lya attach <job-id>` |
 | --- | --- |
-| running, paused, waiting or queued | follows live events until you detach |
+| driven by this daemon, or queued | follows live events until you detach |
+| not finished, but not driven by this daemon (parked on a quota, interrupted, driven by a foreground process) | replays the recorded history, says so, then exits `0` |
 | terminal (`ACCEPTED`, `PUBLISHED`, `FAILED`, `STOPPED`, `WAITING_HUMAN`) | replays the recorded history, then exits `0` |
 | never persisted | fails with `UNKNOWN_JOB` |
 
-A finished job needs no `--replay`; it has nothing else to show, and no live subscription is opened
-for it. See [Daemon — attaching to a job that has already
+Neither of the replayed cases needs `--replay`; there is nothing else to show, and no live
+subscription is opened. See [Daemon — attaching to a job that has already
 finished](daemon.md#attaching-to-a-job-that-has-already-finished).
 
 ```bash
@@ -629,7 +634,8 @@ A request that cannot be delivered fails with a distinct reason, and never repor
   [Persistence and recovery — locks and claims](persistence-and-recovery.md#locks-and-claims).
 * `lya jobs` lists every persisted job whoever is driving it, and stays read-only.
 * `lya submit`, `lya attach`, `lya control` and `lya daemon status`/`stop` are clients: they need a
-  running daemon and report clearly when there is none.
+  running daemon and report clearly when there is none. Each request is given 30 seconds to be
+  answered; an attached event stream has no such limit.
 * `lya resume` refuses `QUEUED` work, so resume can never bypass scheduler concurrency or a
   repository claim. Queued work is started by `lya scheduler --resume-queued` or by a daemon.
 * `lya doctor`, `lya supervisor` and `lya executor` take no locks and persist nothing.

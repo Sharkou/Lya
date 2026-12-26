@@ -21,8 +21,8 @@ use lya::{
             HumanDaemonSink, JsonDaemonSink,
         },
         protocol::{
-            ControlRequest, DaemonRequest, DaemonResponse, DaemonStatus, GitOptions, JobSummary,
-            RunOptions as SubmitRunOptions, SubmitJob, SubmitOutcome,
+            ControlRequest, DaemonIdentity, DaemonRequest, DaemonResponse, DaemonStatus,
+            GitOptions, JobSummary, RunOptions as SubmitRunOptions, SubmitJob, SubmitOutcome,
         },
         runner::DaemonJobDriver,
         server::{Daemon, DaemonConfig},
@@ -1622,8 +1622,8 @@ async fn start_daemon(arguments: &[String]) -> ExitCode {
         }
     };
 
-    match wait_until_ready(&home).await {
-        Ok(Some(identity)) => {
+    match await_started_daemon(&home, child).await {
+        Ok(identity) => {
             println!(
                 "Lya daemon started as process {} on {}.\nLog: {}",
                 identity.process_id,
@@ -1632,22 +1632,59 @@ async fn start_daemon(arguments: &[String]) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Ok(None) => {
-            eprintln!(
-                "The daemon did not become reachable (started as process {}). See {}.",
-                child.id(),
-                log_path.display()
-            );
-            ExitCode::FAILURE
-        }
         Err(error) => {
-            eprintln!(
-                "Could not reach the started daemon: {error}\nSee {}.",
-                log_path.display()
-            );
+            eprintln!("{error}\nSee {}.", log_path.display());
             ExitCode::FAILURE
         }
     }
+}
+
+/// Wait for the daemon this command just launched, and stop it if it never becomes reachable.
+///
+/// The child is detached, so nothing else would: left alone it could keep the claim on `LYA_HOME`,
+/// or start serving after this command had reported a failure.
+async fn await_started_daemon(
+    home: &LyaHome,
+    mut child: std::process::Child,
+) -> Result<DaemonIdentity, String> {
+    let failure = match wait_until_ready(home).await {
+        Ok(Some(identity)) => return Ok(identity),
+        Ok(None) => "The daemon did not become reachable".to_owned(),
+        Err(error) => format!("Could not reach the started daemon: {error}"),
+    };
+    let process_id = child.id();
+    let ending = match stop_unreachable_daemon(&mut child).await {
+        Ok(None) => format!("process {process_id} was stopped"),
+        Ok(Some(status)) => format!("process {process_id} had already ended: {status}"),
+        Err(error) => format!("process {process_id} could not be stopped: {error}"),
+    };
+    Err(format!("{failure} ({ending})."))
+}
+
+/// End a daemon nobody can reach. `Some` when it had already ended by itself.
+async fn stop_unreachable_daemon(
+    child: &mut std::process::Child,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    if let Some(status) = child.try_wait()? {
+        return Ok(Some(status));
+    }
+    // An interrupt first, because on Unix a killed daemon would orphan any provider it had already
+    // started. Windows can signal no detached process, and needs no such step: a provider's Job
+    // Object ends with the daemon that owns it.
+    #[cfg(unix)]
+    {
+        // SAFETY: `child` has not been reaped, so its process ID cannot have been reused.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+        for _ in 0..100 {
+            if child.try_wait()?.is_some() {
+                return Ok(None);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    child.kill()?;
+    child.wait()?;
+    Ok(None)
 }
 
 /// Detach a child from this terminal, so closing the shell cannot take the daemon with it.
@@ -2061,7 +2098,7 @@ async fn submit_to_daemon(arguments: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
         Err(error) => {
-            eprintln!("{error}");
+            eprintln!("{}", submit_failure(&error));
             return ExitCode::FAILURE;
         }
     };
@@ -2102,6 +2139,19 @@ async fn submit_to_daemon(arguments: &[String]) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+/// Why a submission failed, and whether it is safe to repeat.
+///
+/// A lost answer is not a refusal: the jobs may already be queued, and nothing de-duplicates them.
+fn submit_failure(error: &ClientError) -> String {
+    if error.outcome_unknown() {
+        format!(
+            "{error}\nThe work may have been accepted. Check `lya daemon status` before submitting it again, or it may run twice."
+        )
+    } else {
+        error.to_string()
     }
 }
 
@@ -2252,10 +2302,10 @@ async fn attach_to_job(arguments: &[String]) -> ExitCode {
                 if live {
                     println!("Attached to {job_id}. Ctrl+C detaches; the job keeps running.");
                 } else {
-                    // A finished job is replayed rather than followed, so promising that it keeps
-                    // running would be wrong in both halves of the sentence.
+                    // Finished, parked or driven by another process: the reason that ends the
+                    // replay says which. All that is certain here is that nothing will follow.
                     println!(
-                        "Replaying {job_id}. It has finished, so no further events will arrive."
+                        "Replaying {job_id}. This daemon is not driving it, so no further events will arrive."
                     );
                 }
             }
@@ -2490,18 +2540,24 @@ fn parse_control_arguments(arguments: &[String]) -> Result<(String, ControlReque
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{
+        io::{BufRead, BufReader, Read},
+        path::Path,
+        time::Duration,
+    };
 
     use super::{
-        ControlRequest, ExecutorSession, HELP, InterruptAction, RunOutput, SubmitWork, VERSION,
-        control_acknowledgement, help_requested, interactive_enabled, interrupt_action,
-        job_status_succeeded, parse_attach_arguments, parse_control_arguments,
-        parse_daemon_arguments, parse_executor_arguments, parse_jobs_arguments,
-        parse_resume_arguments, parse_run_arguments, parse_scheduler_arguments,
-        parse_submit_arguments, request_graceful_stop, start_control, version_requested,
+        ClientError, ControlRequest, ExecutorSession, HELP, InterruptAction, RunOutput, SubmitWork,
+        VERSION, await_started_daemon, control_acknowledgement, help_requested,
+        interactive_enabled, interrupt_action, job_status_succeeded, parse_attach_arguments,
+        parse_control_arguments, parse_daemon_arguments, parse_executor_arguments,
+        parse_jobs_arguments, parse_resume_arguments, parse_run_arguments,
+        parse_scheduler_arguments, parse_submit_arguments, request_graceful_stop, start_control,
+        submit_failure, version_requested,
     };
     use lya::orchestrator::{
         control::{ControlCommand, ControlReceiver},
+        home::LyaHome,
         state::JobStatus,
     };
 
@@ -3117,5 +3173,72 @@ mod tests {
             );
         }
         assert!(control_acknowledgement("job-7", "SEND").contains("next agent turn"));
+    }
+
+    #[test]
+    fn a_submission_with_an_unknown_outcome_says_to_check_before_retrying() {
+        for error in [ClientError::TimedOut, ClientError::Closed] {
+            assert!(submit_failure(&error).contains("lya daemon status"));
+        }
+        let refused = ClientError::Unexpected("PONG".to_owned());
+        assert_eq!(submit_failure(&refused), refused.to_string());
+    }
+
+    /// Child half of [`a_daemon_that_never_becomes_reachable_is_not_left_running`]: a process that
+    /// is alive and never serves an endpoint.
+    #[test]
+    #[ignore = "child process helper, driven by the unreachable daemon test"]
+    fn unreachable_daemon_helper() {
+        if std::env::var_os("LYA_TEST_UNREACHABLE_DAEMON").is_some() {
+            println!("ALIVE");
+            std::thread::sleep(Duration::from_secs(20));
+            println!("SURVIVED");
+        }
+    }
+
+    /// A start that reports failure must not leave behind the detached process it launched: that
+    /// process could still take the claim later, unseen.
+    #[tokio::test]
+    async fn a_daemon_that_never_becomes_reachable_is_not_left_running() {
+        let path = std::env::temp_dir().join(format!("lya-unreachable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("home should be created");
+        let mut child = std::process::Command::new(
+            std::env::current_exe().expect("the test binary should be locatable"),
+        )
+        .args([
+            "--exact",
+            "tests::unreachable_daemon_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("LYA_TEST_UNREACHABLE_DAEMON", "1")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("the helper should start");
+        let mut output = BufReader::new(child.stdout.take().expect("stdout is piped"));
+        let mut seen = String::new();
+        while !seen.contains("ALIVE") {
+            assert_ne!(
+                output
+                    .read_line(&mut seen)
+                    .expect("the helper should speak"),
+                0,
+                "the helper ended early: {seen}"
+            );
+        }
+
+        let error = await_started_daemon(&LyaHome::from_path(&path), child)
+            .await
+            .expect_err("nothing serves this home");
+
+        // End of output is the proof the process is gone, on every platform.
+        let mut rest = String::new();
+        output
+            .read_to_string(&mut rest)
+            .expect("the helper output should end");
+        assert!(!rest.contains("SURVIVED"), "the child outlived the failure");
+        assert!(error.contains("was stopped"), "{error}");
+        let _ = std::fs::remove_dir_all(path);
     }
 }

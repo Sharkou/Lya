@@ -142,6 +142,9 @@ lya daemon stop
 A different job holds that repository's claim. Only one driver per working tree is allowed, by
 design. Wait for it, or stop it. Same rule about not deleting the claim file.
 
+`lya run`, `lya resume` and `lya scheduler` report this and leave the job alone. The daemon does not:
+a job submitted to it stays `QUEUED` and starts by itself once the repository is free.
+
 Two jobs in two *different* repositories never contend — check that both really resolve to different
 repository roots, remembering that symlinks and `.`/`..` are canonicalized away.
 
@@ -287,7 +290,8 @@ process and endpoint. Use a different `LYA_HOME` if you genuinely want a second 
 
 ### The daemon did not become reachable
 
-The child was started but never answered. Its startup failure is in the log:
+The child was started but never answered, so it was stopped again; nothing is left running. Its
+startup failure is in the log:
 
 ```bash
 tail -n 50 ~/.lya/daemon/daemon.log
@@ -318,7 +322,7 @@ That is the intended answer, not an error. A job in a terminal status replays it
 and exits `0`:
 
 ```text
-Replaying job-1763040000-4812-0. It has finished, so no further events will arrive.
+Replaying job-1763040000-4812-0. This daemon is not driving it, so no further events will arrive.
 ...
 job-1763040000-4812-0 is ACCEPTED; replayed 9 recorded event(s)
 ```
@@ -329,6 +333,18 @@ a crash mid-write can leave behind.
 
 `lya control` against a finished job still reports `JOB_TERMINAL`: observing a finished job is
 harmless, steering one is not.
+
+### `lya attach` says the daemon is not driving the job
+
+The job is not finished, but nothing in this daemon will emit events for it: it is parked on a
+provider quota, it was interrupted, or a foreground `lya run` owns it. For the first two, continue it
+with `lya resume --job <job-id>`.
+
+### `the daemon did not answer within 30 seconds`
+
+The daemon accepted the connection and then said nothing. The request may still be carried out, so
+after a `lya submit` check `lya daemon status` before repeating it. If that times out too, look at
+`LYA_HOME/daemon/daemon.log`.
 
 ### Recorded events look like mojibake in PowerShell
 

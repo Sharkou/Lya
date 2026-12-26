@@ -8,7 +8,7 @@
 //!
 //! * emitting an event never blocks on a viewer, so a slow or vanished client cannot hold up a job;
 //! * a viewer that cannot keep up is told it fell behind and is disconnected, alone;
-//! * a job with no viewers emits into a channel nobody reads, at no cost.
+//! * a job with no viewers has no channel at all, so it emits into nothing, at no cost.
 //!
 //! History is optional and never authoritative. `events.jsonl` can be replayed before the live
 //! stream so an attaching client sees where a job has got to, and [`ReplayGuard`] keeps the join
@@ -17,10 +17,10 @@
 //! live. Decisions are never derived from either stream — the orchestrator reads persisted state.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use tokio::sync::broadcast;
@@ -44,11 +44,40 @@ pub const REPLAY_GUARD_CAPACITY: usize = 256;
 
 /// Fans one job's events out to every attached client.
 ///
-/// One channel per job, created when the job starts emitting and dropped when it is released, so a
-/// daemon that has driven a thousand jobs holds channels only for the jobs it is driving.
+/// A channel exists because somebody is watching, never because a job is emitting: it is created by
+/// the first viewer, and dropped when the job is released or once its viewers have gone. A daemon
+/// that has driven a thousand jobs therefore holds channels only for the ones being watched.
 #[derive(Clone, Default)]
 pub struct JobEventBroadcaster {
-    channels: Arc<Mutex<HashMap<String, broadcast::Sender<Arc<JobEvent>>>>>,
+    streams: Arc<Mutex<Streams>>,
+}
+
+#[derive(Default)]
+struct Streams {
+    channels: HashMap<String, broadcast::Sender<Arc<JobEvent>>>,
+    /// The children each driven chain has started, keyed by the job the driver was handed.
+    ///
+    /// Only that first job is ever released by name, and the children's streams have to end with
+    /// it. Kept until then even for children nobody watches, because a viewer may still arrive.
+    children: HashMap<String, HashSet<String>>,
+}
+
+impl Streams {
+    fn send(&mut self, job_id: &str, event: Arc<JobEvent>) {
+        if let Some(channel) = self.channels.get(job_id)
+            && channel.send(event).is_err()
+        {
+            // Sending fails only when the last viewer has left.
+            self.channels.remove(job_id);
+        }
+    }
+
+    /// A viewer that leaves tells nobody, and a job that never starts neither emits nor is
+    /// released, so abandoned channels are swept whenever another one is about to be added.
+    fn drop_abandoned(&mut self) {
+        self.channels
+            .retain(|_, channel| channel.receiver_count() > 0);
+    }
 }
 
 impl JobEventBroadcaster {
@@ -73,43 +102,39 @@ impl JobEventBroadcaster {
     /// A subscription can be opened before the job emits anything, which is what lets an attaching
     /// client cover the gap while history is being replayed.
     pub fn subscribe(&self, job_id: &str) -> broadcast::Receiver<Arc<JobEvent>> {
-        self.sender(job_id).subscribe()
+        let mut streams = self.streams();
+        streams.drop_abandoned();
+        streams
+            .channels
+            .entry(job_id.to_owned())
+            .or_insert_with(|| broadcast::channel(ATTACH_CHANNEL_CAPACITY).0)
+            .subscribe()
     }
 
-    /// Forget one job's channel. Attached clients see the stream end.
+    /// Forget one driven job and every child its chain started. Attached clients see the stream end.
     pub fn release(&self, job_id: &str) {
-        self.channels
-            .lock()
-            .expect("attach channel lock")
-            .remove(job_id);
+        let mut streams = self.streams();
+        streams.channels.remove(job_id);
+        for child in streams.children.remove(job_id).unwrap_or_default() {
+            streams.channels.remove(&child);
+        }
     }
 
     /// How many clients are attached to anything.
     pub fn attached_clients(&self) -> usize {
-        self.channels
-            .lock()
-            .expect("attach channel lock")
+        self.streams()
+            .channels
             .values()
             .map(broadcast::Sender::receiver_count)
             .sum()
     }
 
     pub fn streaming_job_ids(&self) -> Vec<String> {
-        self.channels
-            .lock()
-            .expect("attach channel lock")
-            .keys()
-            .cloned()
-            .collect()
+        self.streams().channels.keys().cloned().collect()
     }
 
-    fn sender(&self, job_id: &str) -> broadcast::Sender<Arc<JobEvent>> {
-        self.channels
-            .lock()
-            .expect("attach channel lock")
-            .entry(job_id.to_owned())
-            .or_insert_with(|| broadcast::channel(ATTACH_CHANNEL_CAPACITY).0)
-            .clone()
+    fn streams(&self) -> MutexGuard<'_, Streams> {
+        self.streams.lock().expect("attach channel lock")
     }
 }
 
@@ -126,13 +151,17 @@ pub struct BroadcastEventSink {
 impl EventSink for BroadcastEventSink {
     fn emit(&self, event: &JobEvent) -> Result<(), EventSinkError> {
         let event = Arc::new(event.clone());
-        let _ = self
-            .broadcaster
-            .sender(&self.chain)
-            .send(Arc::clone(&event));
+        let mut streams = self.broadcaster.streams();
+        streams.send(&self.chain, Arc::clone(&event));
         // A sequential child also has its own name, and a client may have attached to that.
         if event.job_id != self.chain {
-            let _ = self.broadcaster.sender(&event.job_id).send(event);
+            streams
+                .children
+                .entry(self.chain.clone())
+                .or_default()
+                .insert(event.job_id.clone());
+            let job_id = event.job_id.clone();
+            streams.send(&job_id, event);
         }
         Ok(())
     }
@@ -195,6 +224,8 @@ mod tests {
         fs,
         sync::atomic::{AtomicUsize, Ordering},
     };
+
+    use tokio::sync::broadcast::error::TryRecvError;
 
     use super::{
         ATTACH_CHANNEL_CAPACITY, JobEventBroadcaster, MAX_REPLAYED_EVENTS, ReplayGuard,
@@ -343,6 +374,69 @@ mod tests {
             "a released job's stream is closed"
         );
         assert!(broadcaster.streaming_job_ids().is_empty());
+    }
+
+    /// A daemon runs for weeks and drives far more jobs than anyone watches. Jobs nobody watches,
+    /// including every child of a sequential chain, must not leave a channel behind.
+    #[tokio::test]
+    async fn jobs_nobody_watches_hold_no_channel() {
+        let broadcaster = JobEventBroadcaster::new();
+        let sink = broadcaster.sink("job-parent");
+
+        sink.emit(&event("job-parent", "parent event"))
+            .expect("emit should work");
+        for index in 0..3 {
+            sink.emit(&event(&format!("job-child-{index}"), "child event"))
+                .expect("emit should work");
+        }
+
+        assert!(
+            broadcaster.streaming_job_ids().is_empty(),
+            "{:?}",
+            broadcaster.streaming_job_ids()
+        );
+    }
+
+    /// Watching a job that never starts, or that nobody releases, costs nothing once the viewer
+    /// has left.
+    #[tokio::test]
+    async fn an_abandoned_subscription_does_not_keep_its_channel() {
+        let broadcaster = JobEventBroadcaster::new();
+        for index in 0..3 {
+            drop(broadcaster.subscribe(&format!("job-never-started-{index}")));
+        }
+
+        let _viewer = broadcaster.subscribe("job-watched");
+
+        assert_eq!(broadcaster.streaming_job_ids(), ["job-watched"]);
+    }
+
+    /// Only the first job of a chain is ever released by name, so releasing it has to end the
+    /// streams of the children it started too. One of them may be watched by a client that arrived
+    /// after its last event, which is why the children are remembered rather than inferred from
+    /// who was watching.
+    #[tokio::test]
+    async fn releasing_a_chain_ends_the_streams_of_its_children() {
+        let broadcaster = JobEventBroadcaster::new();
+        let sink = broadcaster.sink("job-parent");
+        let mut early = broadcaster.subscribe("job-child-1");
+        sink.emit(&event("job-child-1", "child event"))
+            .expect("emit should work");
+        sink.emit(&event("job-child-2", "child event"))
+            .expect("emit should work");
+        let mut late = broadcaster.subscribe("job-child-2");
+        let mut unrelated = broadcaster.subscribe("job-other");
+
+        broadcaster.release("job-parent");
+
+        assert!(early.try_recv().is_ok(), "the event it was owed arrives");
+        assert_eq!(early.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(late.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(
+            unrelated.try_recv(),
+            Err(TryRecvError::Empty),
+            "another chain's streams stay open"
+        );
     }
 
     #[test]

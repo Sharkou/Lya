@@ -34,6 +34,13 @@ const READINESS_INTERVAL: Duration = Duration::from_millis(50);
 const RELEASE_ATTEMPTS: u32 = 14_400;
 const RELEASE_INTERVAL: Duration = Duration::from_millis(250);
 
+/// How long a client waits for the answer to one request.
+///
+/// Every request is answered from local state, never by waiting for a job, so this only has to
+/// outlast a loaded machine writing a full batch to disk. It bounds the answer, not an event stream:
+/// after an attach is accepted, silence is what a quiet job sounds like.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub struct DaemonClient {
     connection: DaemonConnection,
 }
@@ -51,13 +58,22 @@ impl DaemonClient {
     ///
     /// A refusal from the daemon is an [`ClientError::Daemon`], not a transport failure: the caller
     /// gets the daemon's own code and message instead of having to read prose.
+    ///
+    /// Bounded by [`RESPONSE_TIMEOUT`]. After [`ClientError::TimedOut`] this client must not be used
+    /// again: a late answer would be read as the answer to the next request.
     pub async fn request(&mut self, request: DaemonRequest) -> Result<DaemonResponse, ClientError> {
         let frame = encode_request(request).map_err(ClientError::Protocol)?;
-        self.connection
-            .write_frame(&frame)
+        let exchange = async {
+            self.connection
+                .write_frame(&frame)
+                .await
+                .map_err(ClientError::Transport)?;
+            self.receive().await
+        };
+        match tokio::time::timeout(RESPONSE_TIMEOUT, exchange)
             .await
-            .map_err(ClientError::Transport)?;
-        match self.receive().await? {
+            .map_err(|_| ClientError::TimedOut)??
+        {
             DaemonResponse::Error { error } => Err(ClientError::Daemon(error)),
             response => Ok(response),
         }
@@ -168,12 +184,21 @@ pub enum ClientError {
     Protocol(String),
     /// The daemon closed the connection without answering.
     Closed,
+    /// The daemon did not answer in time. Whether it acted on the request is unknown.
+    TimedOut,
 }
 
 impl ClientError {
     /// Whether this failure means "no daemon is running".
     pub fn is_not_running(&self) -> bool {
         matches!(self, Self::Transport(error) if error.is_not_running())
+    }
+
+    /// Whether a request that failed this way may nevertheless have been carried out.
+    ///
+    /// Submission is at-least-once, so this is what separates "try again" from "look first".
+    pub fn outcome_unknown(&self) -> bool {
+        matches!(self, Self::TimedOut | Self::Closed | Self::Transport(_))
     }
 }
 
@@ -197,6 +222,11 @@ impl fmt::Display for ClientError {
             Self::Closed => {
                 formatter.write_str("the daemon closed the connection without answering")
             }
+            Self::TimedOut => write!(
+                formatter,
+                "the daemon did not answer within {} seconds; it may still act on the request",
+                RESPONSE_TIMEOUT.as_secs()
+            ),
         }
     }
 }
@@ -218,8 +248,15 @@ mod tests {
         time::Duration,
     };
 
-    use super::{identify, wait_until_released};
-    use crate::{daemon::lock::DaemonLock, orchestrator::home::LyaHome};
+    use super::{DaemonClient, identify, wait_until_released};
+    use crate::{
+        daemon::{
+            lock::DaemonLock,
+            protocol::{DaemonRequest, DaemonResponse, encode_response},
+            transport::{DaemonEndpoint, DaemonListener},
+        },
+        orchestrator::home::LyaHome,
+    };
 
     static NEXT_HOME: AtomicUsize = AtomicUsize::new(0);
 
@@ -266,6 +303,70 @@ mod tests {
                 .await
                 .expect("the claim should be readable"),
             "the wait ends when the claim is released"
+        );
+        let _ = fs::remove_dir_all(home.path());
+    }
+
+    /// A daemon that accepts a connection and then never answers must not hold a command for ever.
+    #[tokio::test]
+    async fn an_unanswered_request_ends_and_says_the_outcome_is_unknown() {
+        let home = home();
+        let mut listener = DaemonListener::bind(&DaemonEndpoint::for_home(&home))
+            .await
+            .expect("the endpoint should bind");
+        let (client, silent) = tokio::join!(DaemonClient::connect(&home), listener.accept());
+        let mut client = client.expect("the client should connect");
+        let _silent = silent.expect("the connection should be accepted");
+
+        tokio::time::pause();
+        let error = tokio::time::timeout(
+            Duration::from_secs(3_600),
+            client.request(DaemonRequest::Status),
+        )
+        .await
+        .expect("a request must not wait for ever")
+        .expect_err("nobody answered");
+
+        assert!(
+            error.to_string().contains("may still act on the request"),
+            "the message must not claim the request failed: {error}"
+        );
+        let _ = fs::remove_dir_all(home.path());
+    }
+
+    /// Only the opening answer of an attach is bounded: a quiet job is not a dead daemon.
+    #[tokio::test]
+    async fn a_quiet_attach_stream_is_never_timed_out() {
+        let home = home();
+        let mut listener = DaemonListener::bind(&DaemonEndpoint::for_home(&home))
+            .await
+            .expect("the endpoint should bind");
+        let (client, served) = tokio::join!(DaemonClient::connect(&home), listener.accept());
+        let mut client = client.expect("the client should connect");
+        let mut served = served.expect("the connection should be accepted");
+        let attached = encode_response(DaemonResponse::Attached {
+            job_id: "job".to_owned(),
+            live: true,
+        })
+        .expect("the response should encode");
+        served
+            .write_frame(&attached)
+            .await
+            .expect("the answer should be sent");
+        client
+            .request(DaemonRequest::Attach {
+                job_id: "job".to_owned(),
+                replay: false,
+            })
+            .await
+            .expect("the attach should be answered");
+
+        tokio::time::pause();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(86_400), client.next_message())
+                .await
+                .is_err(),
+            "a day of silence is still a healthy stream"
         );
         let _ = fs::remove_dir_all(home.path());
     }
