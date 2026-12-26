@@ -24,6 +24,12 @@ every release as potentially breaking: the CLI and the public API are still movi
 * The `ATTACHED` response carries a `live` field saying whether events can still arrive. Additive
   and defaulted, so the protocol version is unchanged.
 
+### Fixed
+
+* A long-running daemon no longer keeps a live-event channel for every job it has driven or been asked
+  to watch. Channels exist only while somebody is attached, and the streams of a sequential chain's
+  children now end with the chain instead of leaving their viewers waiting.
+
 ### Documentation
 
 * Documented terminal-job attach semantics, `total_cost_usd` as provider metadata, and that
