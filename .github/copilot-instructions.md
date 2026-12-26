@@ -14,9 +14,12 @@ Lya is a general-purpose autonomous AI agent written in Rust.
 
 ## Current version
 
-Lya v0.1 is intentionally minimal.
+Lya has two independent runtimes, described in `docs/architecture.md`:
 
-Current goal:
+- the autonomous development orchestrator (jobs, scheduler, daemon, guarded Git publication);
+- the local agent runtime below.
+
+Local agent loop:
 
 User
 → Agent
@@ -27,13 +30,15 @@ User
 → LLM
 → final answer
 
-Current tool:
+Current agent tools:
 - get_current_directory
-
-Planned later:
 - read_file
 - write_file
+- create_directory
+- list_directory
 - run_command
+
+Agent tools planned later:
 - git
 - browser
 - vision

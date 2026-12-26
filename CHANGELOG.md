@@ -8,6 +8,8 @@ every release as potentially breaking: the CLI and the public API are still movi
 
 ## [Unreleased]
 
+## [0.1.2] — 2026-12-26
+
 ### Fixed
 
 * A job submitted to the daemon while another Lya process was driving its repository was refused at
@@ -139,6 +141,7 @@ runtime entries below are listed for completeness so the initial release has a f
 * The Supervisor system prompt escalates to "the project owner" instead of naming an individual, and
   test fixtures use generic project names.
 
-[Unreleased]: https://github.com/Sharkou/Lya/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/Sharkou/Lya/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/Sharkou/Lya/releases/tag/v0.1.2
 [0.1.1]: https://github.com/Sharkou/Lya/releases/tag/v0.1.1
 [0.1.0]: https://github.com/Sharkou/Lya/releases/tag/v0.1.0
