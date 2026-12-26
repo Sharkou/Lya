@@ -1142,8 +1142,8 @@ mod tests {
             events::{DaemonEvent, DaemonEventKind, DaemonEventSink},
             lock::{DaemonLock, DaemonMetadata},
             protocol::{
-                ControlRequest, DaemonRequest, DaemonResponse, DaemonStatus, PROTOCOL_VERSION,
-                RunOptions, SubmitJob, SubmitOutcome,
+                ControlRequest, DaemonRequest, DaemonResponse, DaemonStatus, MAX_MESSAGE_BYTES,
+                PROTOCOL_VERSION, RunOptions, SubmitJob, SubmitOutcome,
             },
             transport::{DaemonEndpoint, TransportError, connect},
         },
@@ -2098,6 +2098,68 @@ mod tests {
             .expect("the gate exists")
             .send(())
             .expect("the job should still be running");
+        client.close().await;
+        daemon.stop().await;
+        let _ = fs::remove_dir_all(home.path());
+        let _ = fs::remove_dir_all(project);
+    }
+
+    /// An event too large for one frame costs the viewer that event, never the stream: the events
+    /// after it still arrive.
+    #[tokio::test]
+    async fn an_oversized_event_does_not_end_the_attach() {
+        let home = home();
+        let project = repository("daemon-oversized");
+        let broadcaster = JobEventBroadcaster::new();
+        let (driver, mut handles) = TestDriver::new(&home, broadcaster.clone(), &["be verbose"]);
+        let daemon =
+            RunningDaemon::start(&home, driver, broadcaster.clone(), DaemonConfig::default()).await;
+        let mut client = daemon.client().await;
+        let job_id = queued_id(&submit(&mut client, vec![job(&project, "be verbose")]).await);
+        handles
+            .started
+            .recv()
+            .await
+            .expect("the job should be driven");
+        let mut viewer = daemon.client().await;
+        viewer
+            .request(DaemonRequest::Attach {
+                job_id: job_id.clone(),
+                replay: false,
+            })
+            .await
+            .expect("attaching should be accepted");
+        // The subscription is opened just after the attach is answered.
+        while broadcaster.attached_clients() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let sink = broadcaster.sink(&job_id);
+        sink.emit(&event(&job_id, &"x".repeat(MAX_MESSAGE_BYTES)))
+            .expect("emit should work");
+        sink.emit(&event(&job_id, "after the large one"))
+            .expect("emit should work");
+
+        let mut messages = Vec::new();
+        while messages.last().map(String::as_str) != Some("after the large one") {
+            match viewer
+                .next_message()
+                .await
+                .expect("the stream should survive an oversized event")
+            {
+                Some(DaemonResponse::Event { event }) => match event.kind {
+                    JobEventKind::ControlMessage { message } => messages.push(message),
+                    other => panic!("unexpected event {other:?}"),
+                },
+                other => panic!("expected an event, got {other:?}"),
+            }
+        }
+        assert!(
+            messages.iter().any(|message| message.contains("omitted")),
+            "the viewer should be told an event is missing: {messages:?}"
+        );
+
+        viewer.close().await;
         client.close().await;
         daemon.stop().await;
         let _ = fs::remove_dir_all(home.path());

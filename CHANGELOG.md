@@ -26,6 +26,10 @@ every release as potentially breaking: the CLI and the public API are still movi
 
 ### Fixed
 
+* A job event larger than the 1 MiB frame limit no longer ends `lya attach`. The viewer is told which
+  event was omitted and the stream continues; the event is still recorded whole in `events.jsonl`. Any
+  other oversized answer, such as the status of a very long queue, is now a clear `INTERNAL` error
+  instead of a broken connection.
 * A long-running daemon no longer keeps a live-event channel for every job it has driven or been asked
   to watch. Channels exist only while somebody is attached, and the streams of a sequential chain's
   children now end with the chain instead of leaving their viewers waiting.
