@@ -256,7 +256,7 @@ Detached from job-1763040000-4812-0: the client fell behind by 128 event(s)
 
 A [sequential chain](autonomous-jobs.md#sequential-jobs) is one piece of work with several job
 identities. Attaching to the job you submitted follows the whole chain, and each job of it can also
-be watched by its own name.
+be watched by its own name. Every one of those streams ends when the chain does.
 
 `--json` streams the raw events instead, one object per line.
 
