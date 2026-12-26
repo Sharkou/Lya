@@ -8,6 +8,24 @@ every release as potentially breaking: the CLI and the public API are still movi
 
 ## [Unreleased]
 
+### Fixed
+
+* A job submitted to the daemon while another Lya process was driving its repository was refused at
+  its turn and then forgotten: still `QUEUED` on disk, but not run until the daemon restarted. It now
+  waits and starts once the repository is free, without holding an execution slot. If the other
+  process ran that same job in the meantime, it is not run a second time. `lya scheduler` still
+  reports such a job as not started and exits non-zero.
+* `lya attach` no longer hangs silently on a job that is not finished but that the daemon is not
+  driving — parked on a provider quota, interrupted, or driven by a foreground process. It replays
+  the recorded history, says why nothing will follow and exits. A viewer whose job stops being driven
+  without its stream closing is now told so as well. Queued jobs can still be attached to.
+* Daemon commands no longer wait for ever for a daemon that accepts a connection and never answers:
+  a request fails after 30 seconds. A quiet `lya attach` stream is never timed out. When a submission
+  ends without an answer, `lya submit` now says to check `lya daemon status` before retrying, because
+  the work may have been accepted.
+* `lya daemon start` no longer leaves its detached process running when it reports that the daemon
+  did not become reachable.
+
 ### Changed
 
 * `lya attach <job-id>` now works on a job that has already finished: it replays the recorded
