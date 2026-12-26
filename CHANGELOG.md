@@ -25,6 +25,15 @@ every release as potentially breaking: the CLI and the public API are still movi
   the work may have been accepted.
 * `lya daemon start` no longer leaves its detached process running when it reports that the daemon
   did not become reachable.
+* A job event larger than the 1 MiB frame limit no longer ends `lya attach`. The viewer is told which
+  event was omitted and the stream continues; the event is still recorded whole in `events.jsonl`. Any
+  other oversized answer, such as the status of a very long queue, is now a clear `INTERNAL` error
+  instead of a broken connection.
+* A long-running daemon no longer keeps a live-event channel for every job it has driven or been asked
+  to watch. Channels exist only while somebody is attached, and the streams of a sequential chain's
+  children now end with the chain instead of leaving their viewers waiting.
+* A daemon that persistently fails to accept connections no longer retries in a busy loop. Repeated
+  failures are retried after a delay that grows to at most one second and never holds up a shutdown.
 
 ### Changed
 

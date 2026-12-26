@@ -269,24 +269,21 @@ impl<D: JobDriver> Daemon<D> {
 
         // Accept until a shutdown is requested. A connection that fails to be accepted is reported
         // and the loop continues: one client's bad luck never ends the daemon.
-        let reason = loop {
-            tokio::select! {
-                reason = state.shutdown.wait() => break reason,
-                accepted = listener.accept() => match accepted {
-                    Ok(connection) => {
-                        let state = Arc::clone(&state);
-                        tokio::spawn(async move { serve_client(state, connection).await });
-                    }
-                    Err(error) => {
-                        state.emit(DaemonEventKind::ClientRejected {
-                            client_id: 0,
-                            code: "INTERNAL".to_owned(),
-                            reason: error.to_string(),
-                        });
-                    }
-                },
-            }
-        };
+        let reason =
+            accept_until_shutdown(&state.shutdown, &mut listener, |accepted| match accepted {
+                Ok(connection) => {
+                    let state = Arc::clone(&state);
+                    tokio::spawn(async move { serve_client(state, connection).await });
+                }
+                Err(error) => {
+                    state.emit(DaemonEventKind::ClientRejected {
+                        client_id: 0,
+                        code: "INTERNAL".to_owned(),
+                        reason: error.to_string(),
+                    });
+                }
+            })
+            .await;
 
         // Graceful shutdown, in the only order that is safe: stop accepting work, then ask every
         // active job for the same graceful stop a foreground Ctrl+C would request, then wait for
@@ -326,6 +323,68 @@ impl<D: JobDriver> Daemon<D> {
         drop(lock);
 
         Ok(DaemonOutcome { reason, report })
+    }
+}
+
+/// Where clients come from.
+///
+/// A trait only so a test can stand in for a listener that keeps failing, which a healthy operating
+/// system offers no portable way to provoke.
+trait ClientSource {
+    type Client;
+
+    fn next_client(&mut self) -> impl Future<Output = Result<Self::Client, TransportError>> + Send;
+}
+
+impl ClientSource for DaemonListener {
+    type Client = DaemonConnection;
+
+    fn next_client(
+        &mut self,
+    ) -> impl Future<Output = Result<DaemonConnection, TransportError>> + Send {
+        self.accept()
+    }
+}
+
+/// The first wait between two failing accepts, doubled for each failure after that.
+const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(10);
+
+/// The longest wait between two accepts, and so the longest a client can be kept waiting once
+/// whatever was wrong has cleared.
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+/// Hand every accepted client, and every failure to accept one, to `handle` until a shutdown is
+/// requested. Returns the reason for the shutdown.
+///
+/// A single failure is one client's bad luck and is retried at once: on Windows a failed accept can
+/// leave the pipe name unserved, and waiting then would tell the next client that no daemon is
+/// running. Failures in a row mean accepting itself is broken, by exhausted file descriptors for
+/// example, and that fails instantly every time, so only those are spaced out.
+async fn accept_until_shutdown<S: ClientSource>(
+    shutdown: &ShutdownSignal,
+    source: &mut S,
+    mut handle: impl FnMut(Result<S::Client, TransportError>),
+) -> String {
+    let mut backoff = None;
+    loop {
+        let accepted = tokio::select! {
+            reason = shutdown.wait() => return reason,
+            accepted = source.next_client() => accepted,
+        };
+        backoff = match (&accepted, backoff) {
+            (Ok(_), _) => None,
+            (Err(_), None) => Some(Duration::ZERO),
+            (Err(_), Some(previous)) => {
+                Some((previous * 2).clamp(ACCEPT_BACKOFF_MIN, ACCEPT_BACKOFF_MAX))
+            }
+        };
+        handle(accepted);
+        if let Some(delay) = backoff.filter(|delay| !delay.is_zero()) {
+            tokio::select! {
+                reason = shutdown.wait() => return reason,
+                () = tokio::time::sleep(delay) => {}
+            }
+        }
     }
 }
 
@@ -1117,7 +1176,10 @@ mod tests {
         task::JoinHandle,
     };
 
-    use super::{Daemon, DaemonConfig, DaemonError, DaemonOutcome};
+    use super::{
+        ClientSource, Daemon, DaemonConfig, DaemonError, DaemonOutcome, ShutdownSignal,
+        accept_until_shutdown,
+    };
     use crate::{
         daemon::{
             attach::JobEventBroadcaster,
@@ -1125,10 +1187,10 @@ mod tests {
             events::{DaemonEvent, DaemonEventKind, DaemonEventSink},
             lock::{DaemonLock, DaemonMetadata},
             protocol::{
-                ControlRequest, DaemonRequest, DaemonResponse, DaemonStatus, PROTOCOL_VERSION,
-                RunOptions, SubmitJob, SubmitOutcome,
+                ControlRequest, DaemonRequest, DaemonResponse, DaemonStatus, MAX_MESSAGE_BYTES,
+                PROTOCOL_VERSION, RunOptions, SubmitJob, SubmitOutcome,
             },
-            transport::{DaemonEndpoint, connect},
+            transport::{DaemonEndpoint, TransportError, connect},
         },
         orchestrator::{
             control::ControlCommand,
@@ -1696,6 +1758,85 @@ mod tests {
         let _ = fs::remove_dir_all(home.path());
     }
 
+    /// Answers every accept at once, from a script given the number of attempts made before it.
+    struct ScriptedSource<F> {
+        attempts: usize,
+        script: F,
+    }
+
+    impl<F> ScriptedSource<F> {
+        fn new(script: F) -> Self {
+            Self {
+                attempts: 0,
+                script,
+            }
+        }
+    }
+
+    impl<F: FnMut(usize) -> Result<(), TransportError>> ClientSource for ScriptedSource<F> {
+        type Client = ();
+
+        fn next_client(&mut self) -> impl Future<Output = Result<(), TransportError>> + Send {
+            let answer = (self.script)(self.attempts);
+            self.attempts += 1;
+            std::future::ready(answer)
+        }
+    }
+
+    /// An `accept` that fails for good — a process out of file descriptors, say — fails instantly
+    /// every time, so retrying it at once is a busy loop. Time is paused: a minute of failures is
+    /// simulated, and the shutdown has to be seen in the middle of a wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_persistent_accept_failure_is_retried_slowly_and_never_delays_a_shutdown() {
+        const RUNAWAY: usize = 10_000;
+        let shutdown = ShutdownSignal::new();
+        let requested_after = Duration::from_millis(60_300);
+        let requester = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(requested_after).await;
+            requester.request("stopped by the test");
+        });
+        let mut source = ScriptedSource::new(|attempt| {
+            if attempt == RUNAWAY {
+                shutdown.request("the accept loop ran away");
+            }
+            Err(TransportError::Io("too many open files".to_owned()))
+        });
+        let mut reported = 0;
+        let started = tokio::time::Instant::now();
+
+        let reason = accept_until_shutdown(&shutdown, &mut source, |_| reported += 1).await;
+
+        assert_eq!(reason, "stopped by the test");
+        let attempts = source.attempts;
+        assert!((60..=70).contains(&attempts), "{attempts} attempts");
+        assert_eq!(reported, attempts, "no failure is hidden");
+        assert!(
+            started.elapsed() < requested_after + Duration::from_millis(5),
+            "the shutdown waited for the backoff: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// One client's bad luck must not slow the next one down, however often it happens.
+    #[tokio::test(start_paused = true)]
+    async fn an_isolated_accept_failure_delays_nobody() {
+        let shutdown = ShutdownSignal::new();
+        let mut source = ScriptedSource::new(|attempt| match attempt {
+            20 => {
+                shutdown.request("done");
+                Ok(())
+            }
+            attempt if attempt % 2 == 0 => Err(TransportError::Io("connection aborted".to_owned())),
+            _ => Ok(()),
+        });
+        let started = tokio::time::Instant::now();
+
+        accept_until_shutdown(&shutdown, &mut source, |_| {}).await;
+
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
     // --------------------------------------------------------------------------------------------
     // Submitting work
     // --------------------------------------------------------------------------------------------
@@ -2002,6 +2143,68 @@ mod tests {
             .expect("the gate exists")
             .send(())
             .expect("the job should still be running");
+        client.close().await;
+        daemon.stop().await;
+        let _ = fs::remove_dir_all(home.path());
+        let _ = fs::remove_dir_all(project);
+    }
+
+    /// An event too large for one frame costs the viewer that event, never the stream: the events
+    /// after it still arrive.
+    #[tokio::test]
+    async fn an_oversized_event_does_not_end_the_attach() {
+        let home = home();
+        let project = repository("daemon-oversized");
+        let broadcaster = JobEventBroadcaster::new();
+        let (driver, mut handles) = TestDriver::new(&home, broadcaster.clone(), &["be verbose"]);
+        let daemon =
+            RunningDaemon::start(&home, driver, broadcaster.clone(), DaemonConfig::default()).await;
+        let mut client = daemon.client().await;
+        let job_id = queued_id(&submit(&mut client, vec![job(&project, "be verbose")]).await);
+        handles
+            .started
+            .recv()
+            .await
+            .expect("the job should be driven");
+        let mut viewer = daemon.client().await;
+        viewer
+            .request(DaemonRequest::Attach {
+                job_id: job_id.clone(),
+                replay: false,
+            })
+            .await
+            .expect("attaching should be accepted");
+        // The subscription is opened just after the attach is answered.
+        while broadcaster.attached_clients() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let sink = broadcaster.sink(&job_id);
+        sink.emit(&event(&job_id, &"x".repeat(MAX_MESSAGE_BYTES)))
+            .expect("emit should work");
+        sink.emit(&event(&job_id, "after the large one"))
+            .expect("emit should work");
+
+        let mut messages = Vec::new();
+        while messages.last().map(String::as_str) != Some("after the large one") {
+            match viewer
+                .next_message()
+                .await
+                .expect("the stream should survive an oversized event")
+            {
+                Some(DaemonResponse::Event { event }) => match event.kind {
+                    JobEventKind::ControlMessage { message } => messages.push(message),
+                    other => panic!("unexpected event {other:?}"),
+                },
+                other => panic!("expected an event, got {other:?}"),
+            }
+        }
+        assert!(
+            messages.iter().any(|message| message.contains("omitted")),
+            "the viewer should be told an event is missing: {messages:?}"
+        );
+
+        viewer.close().await;
         client.close().await;
         daemon.stop().await;
         let _ = fs::remove_dir_all(home.path());
